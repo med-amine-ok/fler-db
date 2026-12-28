@@ -106,7 +106,7 @@ export const ALLOWED_EMAILS = [
     'rami.ahmane@g.enp.edu.dz',
     'aboubaker_taki_eddine.bencheikh@g.enp.edu.dz',
     'sarah_lyna.amara@g.enp.edu.dz',
-    'ibrahim_moubarek.seraghni@g.enp.edu.dz',
+    'ayoub.guechou@g.enp.edu.dz',
 
 
 ].map(email => email.toLowerCase().trim());

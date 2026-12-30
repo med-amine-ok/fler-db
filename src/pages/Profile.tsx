@@ -1,14 +1,23 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Mail, Shield, User, Award, Calendar as CalendarIcon, Edit2, Save, X, Phone, UserCheck, Clock, Leaf, Zap, Flame, PhoneCall, Handshake, Briefcase, Star, Trophy, Crown } from 'lucide-react';
 import { supabase } from '../lib/supabase';
+import { useAccess } from '../lib/access';
+import { countRows, errorMessage, loadScores } from '../lib/data';
+import { useLoad } from '../hooks/useLoad';
 import { Card } from '../components/ui/Card';
 import { Button } from '../components/ui/Button';
-import { Badge } from '../components/ui/Badge';
 import { Input } from '../components/ui/Input';
-import type { Database } from '../lib/database.types';
+import { ErrorNote, PageState } from '../components/ui/States';
 
-type ProfileRecord = Database['public']['Tables']['profiles']['Row'];
-type ActivityRecord = Database['public']['Tables']['activities']['Row'];
+interface ProfileRecord {
+  id: string;
+  full_name: string | null;
+  email: string | null;
+  phone_number: string | null;
+  created_at: string;
+}
+
+const PHONE = /^\+?[0-9 ().-]{6,25}$/;
 
 const BADGES = [
   { min: 0,    label: 'Rookie',               Icon: Leaf,      earned: 'bg-gradient-to-br from-gray-400 to-gray-500',     ring: 'ring-gray-300'   },
@@ -23,127 +32,55 @@ const BADGES = [
 ];
 
 export const Profile = () => {
-  const [loading, setLoading] = useState(true);
-  const [profile, setProfile] = useState<ProfileRecord | null>(null);
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null);
-  const [activities, setActivities] = useState<ActivityRecord[]>([]);
+  const { userId, avatarUrl, season } = useAccess();
+  const load = useCallback(async () => {
+    const [profile, scores, activityCount] = await Promise.all([
+      supabase.from('profiles').select('*').eq('id', userId).single(),
+      loadScores(season.id),
+      countRows('activities', season.id, { userId }),
+    ]);
+    if (profile.error) throw profile.error;
+    return {
+      profile: profile.data as ProfileRecord,
+      currentScore: scores.get(userId)?.points ?? 0,
+      activityCount,
+    };
+  }, [userId, season.id]);
+  const { data, error: loadError, reload } = useLoad(load);
   const [isEditing, setIsEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editForm, setEditForm] = useState({ full_name: '', phone_number: '' });
+  const [error, setError] = useState<string>();
 
-  const [editForm, setEditForm] = useState({
-    full_name: '',
-    phone_number: '',
-  });
+  if (!data) return <PageState error={loadError} reload={reload} />;
+  const { profile, currentScore, activityCount } = data;
+  const team = season.team;
 
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetchProfileData();
-  }, []);
-
-  const fetchProfileData = async () => {
-    try {
-      const { data: { user } } = await supabase.auth.getUser();
-      if (!user) {
-        setError('No authenticated user found.');
-        return;
-      }
-
-      setAvatarUrl(user.user_metadata?.avatar_url || user.user_metadata?.picture || null);
-
-      const { data: profileData, error: profileError } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', user.id)
-        .single();
-
-      if (profileError) {
-        console.error('Profile fetch error:', profileError);
-        throw profileError;
-      }
-
-      if (profileData) {
-        const typedProfile = profileData as unknown as ProfileRecord;
-        setProfile(typedProfile);
-        setEditForm({
-          full_name: typedProfile.full_name || '',
-          phone_number: typedProfile.phone_number || '',
-        });
-      }
-
-      const { data: activitiesData, error: activitiesError } = await supabase
-        .from('activities')
-        .select('*')
-        .eq('user_id', user.id)
-        .order('created_at', { ascending: false });
-
-      if (activitiesError) {
-        console.warn('Activities fetch error (non-critical):', activitiesError);
-      }
-      const fetchedActivities = (activitiesData || []) as unknown as ActivityRecord[];
-      setActivities(fetchedActivities);
-
-    } catch (err: any) {
-      console.error('Error fetching profile data:', err);
-      setError(err.message || 'Failed to load profile data');
-    } finally {
-      setLoading(false);
-    }
+  const startEditing = () => {
+    setEditForm({ full_name: profile.full_name ?? '', phone_number: profile.phone_number ?? '' });
+    setError(undefined);
+    setIsEditing(true);
   };
 
-  const calculateScore = () => {
-    return profile?.ranking || 0;
+  const handleUpdateProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const full_name = editForm.full_name.trim();
+    const phone_number = editForm.phone_number.trim();
+    if (!full_name) return setError('Enter your name.');
+    if (phone_number && !PHONE.test(phone_number))
+      return setError('Enter a valid phone number, for example +213 555 12 34 56.');
+    setSaving(true);
+    const { data: saved, error } = await supabase
+      .from('profiles')
+      .update({ full_name, phone_number: phone_number || null })
+      .eq('id', userId)
+      .select('id');
+    setSaving(false);
+    if (error) return setError(errorMessage(error));
+    if (!saved?.length) return setError('Nothing was saved. Please try again.');
+    setIsEditing(false);
+    reload();
   };
-
-  const handleUpdateProfile = async () => {
-    if (!profile) return;
-    try {
-      const { error } = await (supabase
-        .from('profiles') as any)
-        .update({
-          full_name: editForm.full_name,
-          phone_number: editForm.phone_number,
-        })
-        .eq('id', profile.id);
-
-      if (error) throw error;
-
-      setProfile({ ...profile, ...editForm });
-      setIsEditing(false);
-    } catch (error) {
-      console.error('Error updating profile:', error);
-    }
-  };
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center min-h-[60vh]">
-        <div className="text-center space-y-6">
-          <div className="relative w-16 h-16 mx-auto">
-            <div className="absolute inset-0 border-4 border-primary/20 rounded-full"></div>
-            <div className="absolute inset-0 border-4 border-primary border-t-transparent rounded-full animate-spin"></div>
-          </div>
-          <p className="text-gray-400 font-medium animate-pulse">Synchronizing your profile...</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (!profile || error) {
-    return (
-      <div className="p-12 text-center max-w-lg mx-auto">
-        <div className="w-16 h-16 bg-red-50 text-red-500 rounded-2xl flex items-center justify-center mx-auto mb-6">
-          <X size={32} />
-        </div>
-        <h2 className="text-2xl font-bold text-text mb-2">Something went wrong</h2>
-        <p className="text-gray-500 mb-8">{error || 'We couldn\'t load your profile information. Please check your connection and try again.'}</p>
-        <Button onClick={() => window.location.reload()} variant="outline" className="px-8">
-          Retry Connection
-        </Button>
-      </div>
-    );
-  }
-
-  const currentScore = calculateScore();
 
   const currentBadgeIndex = BADGES.reduce((acc, badge, i) => currentScore >= badge.min ? i : acc, 0);
   const currentBadge = BADGES[currentBadgeIndex];
@@ -155,9 +92,9 @@ export const Profile = () => {
     : 100;
 
   return (
-    <div className="w-full max-w-7xl mx-auto space-y-8 animate-in fade-in duration-700">
+    <div className="w-full max-w-7xl mx-auto space-y-8 ">
       {/* Refined Header Section */}
-      <div className="relative bg-white rounded-[2rem] border border-gray-100 p-8 md:p-10 shadow-sm overflow-hidden group">
+      <div className="relative bg-white rounded-[2rem] border border-gray-100 p-5 md:p-10 shadow-sm overflow-hidden group">
         <div className="absolute top-0 right-0 w-64 h-64 bg-primary/5 rounded-full -mr-20 -mt-20 blur-3xl group-hover:bg-primary/10 transition-colors duration-500"></div>
         <div className="absolute bottom-0 left-0 w-48 h-48 bg-secondary/5 rounded-full -ml-16 -mb-16 blur-3xl group-hover:bg-secondary/10 transition-colors duration-500"></div>
 
@@ -186,8 +123,8 @@ export const Profile = () => {
               </h1>
               {!isEditing && (
                 <button
-                  onClick={() => setIsEditing(true)}
-                  className="flex items-center gap-2 px-4 py-2 bg-gray-50 hover:bg-gray-100 text-gray-600 rounded-xl transition-all font-semibold text-sm border border-gray-100 shadow-sm"
+                  onClick={startEditing}
+                  className="flex items-center gap-2 px-4 py-2 min-h-11 bg-gray-50 hover:bg-gray-100 text-gray-600 rounded-xl transition-all font-semibold text-sm border border-gray-100 shadow-sm"
                 >
                   <Edit2 size={14} />
                   Edit Profile
@@ -198,12 +135,12 @@ export const Profile = () => {
             <div className="flex flex-wrap justify-center md:justify-start gap-3">
               <div className="flex items-center gap-2 px-4 py-2 bg-blue-50/50 text-primary rounded-xl text-sm font-semibold border border-blue-100/50">
                 <Mail size={16} />
-                {profile.email}
+                <span className="min-w-0 break-all">{profile.email}</span>
               </div>
-              {profile.team && (
+              {team && (
                 <div className="flex items-center gap-2 px-4 py-2 bg-emerald-50/50 text-secondary rounded-xl text-sm font-semibold border border-emerald-100/50">
                   <Shield size={16} />
-                  {profile.team.charAt(0).toUpperCase() + profile.team.slice(1)} Team
+                  {team === 'both' ? 'Both Teams' : `${team.charAt(0).toUpperCase()}${team.slice(1)} Team`}
                 </div>
               )}
               <div className="flex items-center gap-2 px-4 py-2 bg-gray-50/50 text-gray-500 rounded-xl text-sm font-semibold border border-gray-100/50">
@@ -218,14 +155,15 @@ export const Profile = () => {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Personal Info Box - Order 1 */}
         <div className="lg:col-span-2 space-y-8 order-1">
-          <Card className="p-8 md:p-10 border border-gray-100/60 shadow-xl shadow-gray-200/20 rounded-[2rem] bg-white relative overflow-hidden">
+          <Card className="p-5 md:p-10 border border-gray-100/60 shadow-xl shadow-gray-200/20 rounded-[2rem] bg-white relative overflow-hidden">
             <div className="flex items-center justify-between mb-10">
               <div className="space-y-1">
                 <h3 className="text-2xl font-black text-text tracking-tight">Personal Information</h3>
-                <p className="text-gray-400 text-sm font-medium">Keep your account details up to date</p>
+                <p className="text-gray-500 text-sm font-medium">Keep your account details up to date</p>
               </div>
               {isEditing && (
                 <button
+                  aria-label="Stop editing"
                   onClick={() => setIsEditing(false)}
                   className="p-3 bg-red-50 text-red-500 hover:bg-red-100 rounded-2xl transition-all"
                 >
@@ -236,15 +174,19 @@ export const Profile = () => {
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-8 md:gap-12">
               {isEditing ? (
-                <div className="col-span-2 space-y-8 animate-in slide-in-from-top-4 duration-300">
+                <form onSubmit={handleUpdateProfile} className="md:col-span-2 space-y-8 animate-fade-in">
+                  <ErrorNote>{error}</ErrorNote>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <div className="space-y-3">
-                      <label className="text-xs font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Full Name</label>
+                      <label htmlFor="profile-name" className="text-xs font-black text-gray-500 uppercase tracking-[0.2em] ml-1">Full Name</label>
                       <div className="relative group">
-                        <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-gray-400 group-focus-within:text-primary transition-colors">
+                        <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-gray-500 group-focus-within:text-primary transition-colors">
                           <User size={18} />
                         </div>
                         <Input
+                          id="profile-name"
+                          required
+                          maxLength={100}
                           value={editForm.full_name}
                           onChange={(e) => setEditForm(prev => ({ ...prev, full_name: e.target.value }))}
                           placeholder="Your full name"
@@ -253,12 +195,14 @@ export const Profile = () => {
                       </div>
                     </div>
                     <div className="space-y-3">
-                      <label className="text-xs font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Phone Number</label>
+                      <label htmlFor="profile-phone" className="text-xs font-black text-gray-500 uppercase tracking-[0.2em] ml-1">Phone Number</label>
                       <div className="relative group">
-                        <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-gray-400 group-focus-within:text-primary transition-colors">
+                        <div className="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none text-gray-500 group-focus-within:text-primary transition-colors">
                           <Phone size={18} />
                         </div>
                         <Input
+                          id="profile-phone"
+                          type="tel"
                           value={editForm.phone_number}
                           onChange={(e) => setEditForm(prev => ({ ...prev, phone_number: e.target.value }))}
                           placeholder="+213 --- --- ---"
@@ -268,28 +212,30 @@ export const Profile = () => {
                     </div>
                     {/* Integrated non-editable items for context */}
                     <div className="space-y-2 opacity-60">
-                      <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Assigned Team</p>
+                      <p className="text-[11px] font-black text-gray-500 uppercase tracking-[0.2em] ml-1">Assigned Team</p>
                       <div className="p-4 rounded-2xl bg-gray-100/50 border border-transparent flex items-center justify-between">
-                        <p className="text-sm font-bold text-text capitalize">{profile.team || 'Unassigned'}</p>
-                        <Shield size={14} className="text-gray-400" />
+                        <p className="text-sm font-bold text-text capitalize">{team || 'Unassigned'}</p>
+                        <Shield size={14} className="text-gray-500" />
                       </div>
                     </div>
                     <div className="space-y-2 opacity-60">
-                      <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1">Activity Records</p>
+                      <p className="text-[11px] font-black text-gray-500 uppercase tracking-[0.2em] ml-1">Activity Records</p>
                       <div className="p-4 rounded-2xl bg-gray-100/50 border border-transparent flex items-center justify-between">
-                        <p className="text-sm font-bold text-text">{activities.length} Logs</p>
-                        <CalendarIcon size={14} className="text-gray-400" />
+                        <p className="text-sm font-bold text-text">{activityCount} Logs</p>
+                        <CalendarIcon size={14} className="text-gray-500" />
                       </div>
                     </div>
                   </div>
-                  <div className="flex gap-4">
+                  <div className="flex flex-wrap gap-4">
                     <Button
-                      onClick={handleUpdateProfile}
+                      type="submit"
+                      disabled={saving}
                       className="flex-1 py-4 gap-2 bg-text hover:bg-black text-white rounded-2xl shadow-xl shadow-gray-200 text-base font-bold transition-all transform hover:-translate-y-0.5 active:translate-y-0"
                     >
                       <Save size={18} /> Update Details
                     </Button>
                     <Button
+                      type="button"
                       variant="outline"
                       onClick={() => setIsEditing(false)}
                       className="px-8 py-4 rounded-2xl font-bold"
@@ -297,11 +243,11 @@ export const Profile = () => {
                       Cancel
                     </Button>
                   </div>
-                </div>
+                </form>
               ) : (
                 <>
                   <div className="group space-y-2">
-                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
+                    <p className="text-[11px] font-black text-gray-500 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
                       Full Name
                     </p>
                     <div className="p-5 rounded-2xl bg-gray-50/50 border border-gray-50 group-hover:bg-white group-hover:border-primary/20 group-hover:shadow-md transition-all duration-300">
@@ -309,7 +255,7 @@ export const Profile = () => {
                     </div>
                   </div>
                   <div className="group space-y-2">
-                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
+                    <p className="text-[11px] font-black text-gray-500 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
                       Phone Contact
                     </p>
                     <div className="p-5 rounded-2xl bg-gray-50/50 border border-gray-50 group-hover:bg-white group-hover:border-primary/20 group-hover:shadow-md transition-all duration-300">
@@ -317,22 +263,19 @@ export const Profile = () => {
                     </div>
                   </div>
                   <div className="group space-y-2">
-                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
+                    <p className="text-[11px] font-black text-gray-500 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
                       Assigned Team
                     </p>
                     <div className="p-5 rounded-2xl bg-gray-50/50 border border-gray-50 group-hover:bg-white group-hover:border-primary/20 group-hover:shadow-md transition-all duration-300 flex items-center justify-between">
-                      <p className="text-lg font-bold text-text capitalize">{profile.team || 'Unassigned'}</p>
-                      <Badge variant={profile.team === 'logistics' ? 'default' : 'success'} className="rounded-xl px-4 py-1.5 border-0 shadow-sm">
-                        Active
-                      </Badge>
+                      <p className="text-lg font-bold text-text capitalize">{team || 'Unassigned'}</p>
                     </div>
                   </div>
                   <div className="group space-y-2">
-                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
+                    <p className="text-[11px] font-black text-gray-500 uppercase tracking-[0.2em] ml-1 flex items-center gap-2">
                       Platform Activity
                     </p>
                     <div className="p-5 rounded-2xl bg-gray-50/50 border border-gray-50 group-hover:bg-white group-hover:border-primary/20 group-hover:shadow-md transition-all duration-300 flex items-center justify-between">
-                      <p className="text-lg font-bold text-text">{activities.length} Recorded Logs</p>
+                      <p className="text-lg font-bold text-text">{activityCount} Recorded Logs</p>
                       <div className="w-8 h-8 rounded-lg bg-primary/10 flex items-center justify-center text-primary group-hover:bg-primary group-hover:text-white transition-all duration-300">
                         <CalendarIcon size={16} />
                       </div>
@@ -347,7 +290,7 @@ export const Profile = () => {
         {/* Stats Column - Right 1/3 - Order 2 */}
         <div className="space-y-8 order-2 lg:order-2">
           {/* Ranking Card */}
-          <Card className="relative p-10 bg-sidebar text-white rounded-[2.5rem] shadow-2xl shadow-sidebar/20 overflow-hidden group border-0">
+          <Card className="relative p-6 md:p-10 bg-sidebar text-white rounded-[2.5rem] shadow-2xl shadow-sidebar/20 overflow-hidden group border-0">
             <div className="absolute -top-10 -right-10 w-40 h-40 bg-white/5 rounded-full blur-2xl group-hover:bg-white/10 transition-colors duration-500"></div>
             <div className="relative space-y-6">
               <div className="flex items-center justify-between">
@@ -355,7 +298,7 @@ export const Profile = () => {
                   <Award size={28} className="text-secondary" />
                 </div>
                 <div className="text-right">
-                  <p className="text-[10px] font-black uppercase tracking-[0.25em] opacity-40">Current Badge</p>
+                  <p className="text-[11px] font-black uppercase tracking-[0.25em] opacity-70">Current Badge</p>
                   <p className="text-xl font-black bg-gradient-to-br from-primary to-secondary bg-clip-text text-transparent flex items-center justify-end gap-1.5">
                     <currentBadge.Icon size={18} />
                     {currentBadge.label}
@@ -364,19 +307,19 @@ export const Profile = () => {
               </div>
               <div>
                 <p className="text-6xl md:text-7xl font-black tracking-tighter mb-2 drop-shadow-sm">{currentScore}</p>
-                <p className="text-sm font-bold opacity-60">Dynamic points earned through platform activity</p>
+                <p className="text-sm font-bold opacity-60">Points earned in {season.name}</p>
               </div>
               <div className="pt-6 border-t border-white/10">
                 <div className="flex justify-between items-end">
                   <div className="space-y-1">
-                    <p className="text-[10px] font-black uppercase tracking-[0.2em] opacity-40">Current Badge</p>
+                    <p className="text-[11px] font-black uppercase tracking-[0.2em] opacity-70">Current Badge</p>
                     <p className="font-bold opacity-80 flex items-center gap-1.5">
                       <currentBadge.Icon size={14} />
                       {currentBadge.label}
                     </p>
                   </div>
                   <div className="text-right space-y-1">
-                    <p className="text-[10px] font-black uppercase tracking-[0.2em] opacity-40">Next Badge</p>
+                    <p className="text-[11px] font-black uppercase tracking-[0.2em] opacity-70">Next Badge</p>
                     {nextBadge ? (
                       <p className="font-bold text-secondary flex items-center justify-end gap-1.5">
                         <nextBadge.Icon size={14} />
@@ -394,7 +337,7 @@ export const Profile = () => {
                   />
                 </div>
                 {nextBadge && (
-                  <p className="text-[9px] font-bold opacity-40 mt-1.5 text-right">
+                  <p className="text-[11px] font-bold opacity-70 mt-1.5 text-right">
                     {nextBadge.min - currentScore} pts to {nextBadge.label}
                   </p>
                 )}
@@ -404,9 +347,9 @@ export const Profile = () => {
         </div>
 
         {/* Badge Section - Order 3 */}
-        <Card className="p-8 border border-gray-100/60 shadow-xl shadow-gray-200/20 rounded-[2rem] bg-white overflow-hidden order-3 lg:col-span-3">
+        <Card className="p-5 md:p-8 border border-gray-100/60 shadow-xl shadow-gray-200/20 rounded-[2rem] bg-white overflow-hidden order-3 lg:col-span-3">
           <div className="space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap gap-3 items-center justify-between">
               <div className="space-y-1">
                 <h3 className="text-2xl font-black text-text tracking-tight">Achievements</h3>
                 
@@ -414,7 +357,7 @@ export const Profile = () => {
               <div className={`flex items-center gap-3 px-5 py-3 rounded-2xl ${currentBadge.earned} text-white shadow-lg`}>
                 <currentBadge.Icon size={22} />
                 <div>
-                  <p className="text-[9px] font-black uppercase tracking-[0.2em] opacity-70">Current Badge</p>
+                  <p className="text-[11px] font-black uppercase tracking-[0.2em] opacity-70">Current Badge</p>
                   <p className="text-base font-black leading-tight">{currentBadge.label}</p>
                 </div>
               </div>
@@ -431,17 +374,17 @@ export const Profile = () => {
                     className={`relative flex flex-col items-center gap-2 p-3 rounded-2xl transition-all duration-300 ${
                       isEarned
                         ? `${badge.earned} text-white shadow-md ring-2 ${badge.ring} ring-offset-2`
-                        : 'bg-gray-50 text-gray-300 border border-gray-100'
+                        : 'bg-gray-50 text-gray-500 border border-gray-100'
                     }`}
                   >
                     {isCurrent && (
                       <span className="absolute -top-2 -right-2 w-4 h-4 bg-secondary rounded-full border-2 border-white shadow animate-pulse" />
                     )}
                     <badge.Icon size={22} className={isEarned ? 'opacity-100' : 'opacity-20'} />
-                    <p className={`text-[8px] font-black uppercase tracking-wide text-center leading-tight ${
-                      isEarned ? 'text-white/80' : 'text-gray-300'
+                    <p className={`text-[11px] font-black tracking-tight text-center leading-tight break-words max-w-full ${
+                      isEarned ? 'text-white' : 'text-gray-500'
                     }`}>{badge.label}</p>
-                    <p className={`text-[7px] font-bold ${isEarned ? 'text-white/50' : 'text-gray-200'}`}>{badge.min}pts</p>
+                    <p className={`text-[11px] font-bold ${isEarned ? 'text-white' : 'text-gray-500'}`}>{badge.min}pts</p>
                   </div>
                 );
               })}
@@ -450,7 +393,7 @@ export const Profile = () => {
             {/* Progress to next badge */}
             {nextBadge ? (
               <div className="space-y-2 pt-2">
-                <div className="flex justify-between items-center text-xs font-bold text-gray-400">
+                <div className="flex justify-between items-center text-xs font-bold text-gray-500">
                   <span className="flex items-center gap-1.5">
                     <nextBadge.Icon size={13} />
                     Next: <span className="text-text">{nextBadge.label}</span>
@@ -466,7 +409,7 @@ export const Profile = () => {
                     style={{ width: `${progressPct}%` }}
                   />
                 </div>
-                <p className="text-[10px] text-gray-400 font-semibold text-right">{nextMin - currentScore} points to go</p>
+                <p className="text-[11px] text-gray-500 font-semibold text-right">{nextMin - currentScore} points to go</p>
               </div>
             ) : (
               <div className="flex items-center justify-center gap-3 py-3 rounded-2xl bg-gradient-to-r from-violet-50 to-pink-50 border border-violet-100">

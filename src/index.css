@@ -6,8 +6,47 @@
   body {
     @apply bg-background text-text;
   }
+
+  /* Comfortable targets on every touch screen, tablets included */
+  @media (pointer: coarse) {
+    button,
+    select,
+    input:not([type='checkbox'], [type='radio']) {
+      min-height: 2.75rem !important;
+    }
+  }
+
+  :focus-visible {
+    @apply outline outline-2 outline-offset-2 outline-primary;
+  }
 }
 
-.glass-card {
-  @apply bg-white rounded-xl shadow-sm border border-gray-100;
+@layer components {
+  .glass-card {
+    @apply bg-white rounded-xl shadow-sm border border-gray-100;
+  }
+}
+
+@layer utilities {
+  .pb-safe {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+
+  .hide-scrollbar {
+    scrollbar-width: none;
+  }
+
+  .hide-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

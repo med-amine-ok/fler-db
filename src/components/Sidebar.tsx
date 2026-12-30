@@ -8,11 +8,21 @@ import {
   ClipboardList,
   ChevronLeft,
   Truck,
+  Users,
+  KeyRound,
+  LogOut,
 } from "lucide-react";
 import { clsx } from "clsx";
-import { supabase } from "../lib/supabase";
-import { useEffect, useRef, useState } from "react";
-import { SUPER_ADMIN_EMAIL, SECRETARY_EMAILS } from "../lib/constants";
+import { useRef, useState } from "react";
+import { useAccess } from "../lib/access";
+
+interface NavItem {
+  icon: React.ElementType;
+  label: string;
+  path: string;
+  end?: boolean;
+  shortcut?: string;
+}
 
 interface SidebarProps {
   sidebarOpen: boolean;
@@ -75,6 +85,7 @@ const SideNavLink = ({
   collapsed,
   onClose,
   shortcut,
+  end,
 }: {
   icon: React.ElementType;
   label: string;
@@ -82,8 +93,9 @@ const SideNavLink = ({
   collapsed: boolean;
   onClose: () => void;
   shortcut?: string;
+  end?: boolean;
 }) => (
-  <NavLink to={path} onClick={onClose} className="block w-full">
+  <NavLink to={path} end={end} onClick={onClose} aria-label={label} className="block w-full">
     {({ isActive }) =>
       collapsed ? (
         <div
@@ -118,7 +130,7 @@ const SideNavLink = ({
           {shortcut && (
             <kbd
               className={clsx(
-                "hidden group-hover/link:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-mono border transition-all shrink-0",
+                "hidden group-hover/link:inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-mono border transition-all shrink-0",
                 isActive
                   ? "bg-white/20 border-white/20 text-white"
                   : "bg-white/5 border-white/5 text-gray-500",
@@ -139,69 +151,46 @@ export const Sidebar = ({
   sidebarCollapsed,
   setSidebarCollapsed,
 }: SidebarProps) => {
-  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
-  const [isSecretary, setIsSecretary] = useState(false);
+  const { isAdmin, isSecretary, signOut } = useAccess();
 
-  useEffect(() => {
-    supabase.auth.getUser().then(({ data: { user } }) => {
-      const email = user?.email?.toLowerCase() || "";
-      if (email === SUPER_ADMIN_EMAIL) setIsSuperAdmin(true);
-      if (SECRETARY_EMAILS.includes(email)) setIsSecretary(true);
-    });
-  }, []);
-
-  const navItems = [
-    { icon: LayoutDashboard, label: "Overview", path: "/home", shortcut: "⌥1" },
-    { icon: Database, label: "Database", path: "/database", shortcut: "⌥2" },
-    { icon: Calendar, label: "Events", path: "/events", shortcut: "⌥3" },
+  const navItems: NavItem[] = [
+    { icon: LayoutDashboard, label: "Overview", path: "/home", shortcut: "Alt+1" },
+    { icon: Database, label: "Database", path: "/database", shortcut: "Alt+2" },
+    { icon: Calendar, label: "Events", path: "/events", shortcut: "Alt+3" },
     {
       icon: Truck,
-      label: "Logistics Teams",
+      label: "Logistics",
       path: "/teams/logistics",
-      shortcut: "⌥4",
     },
-    { icon: User, label: "My Profile", path: "/profile", shortcut: "⌥5" },
+    { icon: Users, label: "Teams", path: "/teams", end: true, shortcut: "Alt+4" },
+    { icon: User, label: "My Profile", path: "/profile", shortcut: "Alt+5" },
   ];
 
-  const secretaryItems = [
+  const secretaryItems: NavItem[] = [
     {
       icon: ClipboardList,
       label: "Secretary",
       path: "/secretary",
-      shortcut: "⌥S",
     },
   ];
-  const adminItems = [
+  const adminItems: NavItem[] = [
+    { icon: KeyRound, label: "Access & Seasons", path: "/access" },
     {
       icon: ShieldCheck,
       label: "Super Admin",
       path: "/super-admin",
-      shortcut: "⌥A",
     },
   ];
 
+  const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
+  const collapsed = sidebarCollapsed && !isMobile;
+
   const closeMobile = () => setSidebarOpen(false);
 
-  // Show both icon and label on mobile (w-full), only collapse on desktop
-  const renderItems = (items: typeof navItems) =>
+  const renderItems = (items: NavItem[]) =>
     items.map((item) => {
-      // If on mobile (sidebarOpen is true and window.innerWidth < 768), always show label
-      const isMobile = typeof window !== "undefined" && window.innerWidth < 768;
-      if (isMobile) {
-        return (
-          <SideNavLink
-            key={item.path}
-            icon={item.icon}
-            label={item.label}
-            path={item.path}
-            collapsed={false}
-            onClose={closeMobile}
-            shortcut={item.shortcut}
-          />
-        );
-      }
       // Desktop: collapse logic
-      return sidebarCollapsed ? (
+      return collapsed ? (
         <NavTooltip key={item.path} label={item.label}>
           <SideNavLink
             icon={item.icon}
@@ -210,6 +199,7 @@ export const Sidebar = ({
             collapsed={true}
             onClose={closeMobile}
             shortcut={item.shortcut}
+            end={item.end}
           />
         </NavTooltip>
       ) : (
@@ -221,6 +211,7 @@ export const Sidebar = ({
           collapsed={false}
           onClose={closeMobile}
           shortcut={item.shortcut}
+            end={item.end}
         />
       );
     });
@@ -247,19 +238,19 @@ export const Sidebar = ({
           sidebarCollapsed ? "md:w-16" : "md:w-72",
           /* mobile: always w-72, slides in/out */
           "w-72",
-          sidebarOpen ? "translate-x-0" : "-translate-x-full md:translate-x-0",
+          sidebarOpen ? "translate-x-0" : "-translate-x-full invisible md:visible md:translate-x-0",
         )}
       >
         {/* Header */}
         <div
           className={clsx(
             "flex items-center border-b border-white/5 shrink-0 transition-all duration-300",
-            sidebarCollapsed
+            collapsed
               ? "justify-center px-2 py-5"
               : "justify-between px-6 py-5 md:px-8",
           )}
         >
-          {!sidebarCollapsed && (
+          {!collapsed && (
             <h1 className="text-xl md:text-2xl font-bold tracking-tighter bg-gradient-to-br from-primary to-secondary bg-clip-text text-transparent whitespace-nowrap overflow-hidden">
               FLER DataBase
             </h1>
@@ -271,18 +262,18 @@ export const Sidebar = ({
             className={clsx(
               "hidden md:flex items-center justify-center rounded-xl transition-all duration-200",
               "hover:bg-white/10 text-gray-400 hover:text-white shrink-0",
-              sidebarCollapsed ? "w-10 h-10" : "w-8 h-8",
+              collapsed ? "w-10 h-10" : "w-8 h-8",
             )}
             aria-label={
-              sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"
+              collapsed ? "Expand sidebar" : "Collapse sidebar"
             }
-            title={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+            title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
           >
             <ChevronLeft
               size={18}
               className={clsx(
                 "transition-transform duration-300",
-                sidebarCollapsed && "rotate-180",
+                collapsed && "rotate-180",
               )}
             />
           </button>
@@ -290,7 +281,7 @@ export const Sidebar = ({
           {/* Mobile X close */}
           <button
             onClick={closeMobile}
-            className="md:hidden w-9 h-9 flex items-center justify-center rounded-xl hover:bg-white/10 transition-colors relative shrink-0"
+            className="md:hidden w-11 h-11 flex items-center justify-center rounded-xl hover:bg-white/10 transition-colors relative shrink-0"
             aria-label="Close sidebar"
           >
             <span className="absolute block w-5 h-0.5 bg-white rounded-full rotate-45" />
@@ -302,13 +293,13 @@ export const Sidebar = ({
         <nav
           className={clsx(
             "flex-1 py-4 overflow-y-auto",
-            sidebarCollapsed
+            collapsed
               ? "flex flex-col items-center gap-1 px-3"
               : "px-4 space-y-1",
           )}
         >
           {/* Main label */}
-          {!sidebarCollapsed ? (
+          {!collapsed ? (
             <p className="px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-3">
               Menu
             </p>
@@ -320,7 +311,7 @@ export const Sidebar = ({
 
           {isSecretary && (
             <>
-              {sidebarCollapsed ? (
+              {collapsed ? (
                 <div className="w-6 h-px bg-white/10 my-2" />
               ) : (
                 <p className="px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2 mt-6">
@@ -331,9 +322,9 @@ export const Sidebar = ({
             </>
           )}
 
-          {isSuperAdmin && (
+          {isAdmin && (
             <>
-              {sidebarCollapsed ? (
+              {collapsed ? (
                 <div className="w-6 h-px bg-white/10 my-2" />
               ) : (
                 <p className="px-4 text-xs font-semibold text-gray-500 uppercase tracking-wider mb-2 mt-6">
@@ -344,6 +335,14 @@ export const Sidebar = ({
             </>
           )}
         </nav>
+
+        {/* The header has no room for this on phones */}
+        <button
+          onClick={signOut}
+          className="md:hidden m-4 px-4 py-3.5 flex items-center gap-3.5 rounded-xl bg-white/5 text-gray-300 hover:text-white text-sm font-semibold"
+        >
+          <LogOut size={22} /> Logout
+        </button>
       </aside>
     </>
   );

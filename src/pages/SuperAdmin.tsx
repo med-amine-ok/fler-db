@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import { supabase } from "../lib/supabase";
 import {
   Users,
@@ -14,7 +15,7 @@ import {
   RefreshCw,
   Trophy,
   History,
-  Lock,
+  KeyRound,
   ArrowUpRight,
   PieChart,
   X,
@@ -24,227 +25,150 @@ import { Badge } from "../components/ui/Badge";
 
 import { advancedMatch } from "../utils/search";
 import { Modal } from "../components/ui/Modal";
+import { Button } from "../components/ui/Button";
+import { ErrorNote, PageState } from "../components/ui/States";
+import { useLoad } from "../hooks/useLoad";
+import { useAccess } from "../lib/access";
+import {
+  countRows,
+  loadActivities,
+  loadContacts,
+  loadPeople,
+  loadScores,
+  methodLabel,
+  ownerName,
+  errorMessage,
+  type Kind,
+} from "../lib/data";
+import { downloadCsv } from "../lib/export";
 
-interface Stats {
-  totalUsers: number;
-  totalActivities: number;
-  totalEvents: number;
-  totalEntries: number;
-  activeToday: number;
-  signedDeals: number;
-}
+const loadCenter = async (seasonId: number) => {
+  const today = new Date(new Date().setHours(0, 0, 0, 0)).toISOString();
+  const [people, scores, actions, actionsToday, companies, logistics, signed, activities] =
+    await Promise.all([
+      loadPeople(seasonId),
+      loadScores(seasonId),
+      countRows("activities", seasonId),
+      countRows("activities", seasonId, { since: today }),
+      countRows("companies", seasonId),
+      countRows("logistics", seasonId),
+      countRows("companies", seasonId, { status: "signed" }),
+      loadActivities(seasonId, 50),
+    ]);
+  return {
+    // Blocked people stay on the board only if they have points this season.
+    users: people
+      .filter((p) => !p.disabled || scores.has(p.user_id))
+      .map((p) => ({
+        ...p,
+        points: scores.get(p.user_id)?.points ?? 0,
+        contacts: scores.get(p.user_id)?.contacts ?? 0,
+      }))
+      .sort((a, b) => b.points - a.points)
+      .map((p, i) => ({ ...p, rank: i + 1 })),
+    active: people.filter((p) => !p.disabled),
+    actions,
+    actionsToday,
+    records: companies + logistics,
+    signed,
+    activities,
+  };
+};
 
-interface UserProfile {
-  id: string;
-  full_name: string | null;
-  email: string | null;
-  phone_number: string | null;
-  team: "logistics" | "sponsoring" | "both" | null;
-  created_at: string;
-  ranking: number | null;
-  activities_count?: number;
-}
-
-interface ActivityItem {
-  id: number;
-  user_id: string;
-  source: string;
-  contact_method: string;
-  created_at: string;
-  user_name?: string;
-}
+/** Mail programs often refuse longer lists. */
+const BCC_GROUP = 40;
 
 export const SuperAdmin = () => {
-  const [stats, setStats] = useState<Stats>({
-    totalUsers: 0,
-    totalActivities: 0,
-    totalEvents: 0,
-    totalEntries: 0,
-    activeToday: 0,
-    signedDeals: 0,
-  });
-  const [users, setUsers] = useState<UserProfile[]>([]);
-  const [, setRecentActivities] = useState<ActivityItem[]>([]);
-  const [allActivities, setAllActivities] = useState<ActivityItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const { season } = useAccess();
+  const load = useCallback(() => loadCenter(season.id), [season.id]);
+  const { data, error, refreshing, reload } = useLoad(load);
   const [searchTerm, setSearchTerm] = useState("");
   const [filterTeam, setFilterTeam] = useState<string>("all");
+  const [open, setOpen] = useState<"audit" | "export" | "broadcast" | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string }>();
 
-  // Modals state
-  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
-  const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false);
-
+  // Refresh after a change, once things have been quiet for a second.
   useEffect(() => {
-    fetchData();
-
-    // Listen to both tables so any change (delete from activities,
-    // manual ranking edit in profiles) triggers a live refresh.
+    let timer: ReturnType<typeof setTimeout>;
     const channel = supabase
       .channel("ranking-live-updates")
       .on(
         "postgres_changes",
-        { event: "*", schema: "public", table: "profiles" },
-        () => fetchData(true),
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "activities" },
-        () => fetchData(true),
+        {
+          event: "*",
+          schema: "public",
+          table: "activities",
+          filter: `season_id=eq.${season.id}`,
+        },
+        () => {
+          clearTimeout(timer);
+          timer = setTimeout(reload, 1000);
+        },
       )
       .subscribe();
-
     return () => {
+      clearTimeout(timer);
       supabase.removeChannel(channel);
     };
-  }, []);
+  }, [season.id, reload]);
 
-  const fetchData = async (isRefresh = false) => {
+  if (!data) return <PageState error={error} reload={reload} />;
+  const { users } = data;
+  const emails = data.active.map((u) => u.email);
+  const groups = Array.from(
+    { length: Math.ceil(emails.length / BCC_GROUP) },
+    (_, i) => emails.slice(i * BCC_GROUP, (i + 1) * BCC_GROUP),
+  );
+
+  const show = (what: typeof open) => {
+    setMessage(undefined);
+    setOpen(what);
+  };
+
+  const exportMembers = () =>
+    downloadCsv(`fler_members_${season.id}`, [
+      ["Rank", "Name", "Email", "Team", "Score", "Contacts"],
+      ...users.map((u) => [u.rank, u.full_name, u.email, u.team ?? "Unassigned", u.points, u.contacts]),
+    ]);
+
+  const exportContacts = async (kind: Kind) => {
     try {
-      if (isRefresh) setRefreshing(true);
-      else setLoading(true);
-
-      // Fetch Stats
-      const [
-        { count: userCount },
-        { count: activityCount },
-        { count: eventCount },
-        { count: companyCount },
-        { count: logisticsCount },
-        { data: todayActivities },
-        { count: signedCount },
-      ] = await Promise.all([
-        supabase.from("profiles").select("*", { count: "exact", head: true }),
-        supabase.from("activities").select("*", { count: "exact", head: true }),
-        supabase.from("events").select("*", { count: "exact", head: true }),
-        supabase.from("companies").select("*", { count: "exact", head: true }),
-        supabase.from("logistics").select("*", { count: "exact", head: true }),
-        supabase
-          .from("activities")
-          .select("*")
-          .gte(
-            "created_at",
-            new Date(new Date().setHours(0, 0, 0, 0)).toISOString(),
-          ),
-        supabase
-          .from("companies")
-          .select("*", { count: "exact", head: true })
-          .eq("status", "signed"),
+      const rows = await loadContacts(kind, season.id);
+      downloadCsv(`fler_${kind}_${season.id}`, [
+        ["Name", "Type", "Event", "Status", "Method", "Contact", "Assigned To", "Notes", "Created"],
+        ...rows.map((c) => [
+          c.name, c.type ?? "company", c.events?.name, c.status, methodLabel(c.contact_method),
+          c.contact, ownerName(c), c.notes, c.created_at.slice(0, 10),
+        ]),
       ]);
-
-      setStats({
-        totalUsers: userCount || 0,
-        totalActivities: activityCount || 0,
-        totalEvents: eventCount || 0,
-        totalEntries: (companyCount || 0) + (logisticsCount || 0),
-        activeToday: todayActivities?.length || 0,
-        signedDeals: signedCount || 0,
-      });
-
-      // Fetch Users with ranking
-      const { data: profilesData } = await supabase
-        .from("profiles")
-        .select(
-          `
-          *,
-          activities:activities(count)
-        `,
-        )
-        .order("ranking", { ascending: false });
-
-      if (profilesData) {
-        const formattedUsers = profilesData.map((u: any) => ({
-          ...u,
-          activities_count: u.activities?.[0]?.count || 0,
-          ranking: u.ranking || 0,
-        }));
-
-        // Final robustness sort
-        formattedUsers.sort((a, b) => (b.ranking || 0) - (a.ranking || 0));
-        setUsers(formattedUsers);
-      }
-
-      // Fetch Recent System Activity
-      const { data: activitiesData } = await supabase
-        .from("activities")
-        .select(
-          `
-          *,
-          profiles:user_id(full_name)
-        `,
-        )
-        .order("created_at", { ascending: false })
-        .limit(50);
-
-      if (activitiesData) {
-        const formatted = activitiesData.map((a: any) => ({
-          ...a,
-          user_name: a.profiles?.full_name || "System",
-        }));
-        setRecentActivities(formatted.slice(0, 10));
-        setAllActivities(formatted);
-      }
-    } catch (error) {
-      console.error("Error fetching admin data:", error);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+      setMessage({ ok: true, text: `${rows.length} records exported.` });
+    } catch (e) {
+      setMessage({ ok: false, text: errorMessage(e) });
     }
   };
 
-  const handleExportData = () => {
-    const csvContent =
-      "data:text/csv;charset=utf-8," +
-      "Name,Email,Team,Ranking,Activities,Joined\n" +
-      users
-        .map(
-          (u) =>
-            `${u.full_name},${u.email},${u.team || "Unassigned"},${u.ranking || 0},${u.activities_count},${new Date(u.created_at).toLocaleDateString("en-US")}`,
-        )
-        .join("\n");
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    link.setAttribute(
-      "download",
-      `fler_admin_export_${new Date().toISOString().split("T")[0]}.csv`,
-    );
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  const copyEmails = async () => {
+    try {
+      await navigator.clipboard.writeText(emails.join(", "));
+      setMessage({ ok: true, text: `${emails.length} addresses copied. Paste them in Bcc.` });
+    } catch {
+      setMessage({ ok: false, text: "Copying was blocked by the browser." });
+    }
   };
 
-  const handleEmailAll = () => {
-    const emails = users
-      .map((u) => u.email)
-      .filter(Boolean)
-      .join(",");
-    window.location.href = `mailto:${emails}?subject=Update from FLer Admin&body=Hello team,`;
-  };
-
-  const filteredUsers = users.filter((user) => {
-    const matchesSearch = advancedMatch(user, searchTerm);
-    const matchesTeam = filterTeam === "all" || user.team === filterTeam;
-    return matchesSearch && matchesTeam;
-  });
+  const filteredUsers = users.filter(
+    (user) =>
+      advancedMatch({ name: user.full_name, email: user.email, team: user.team }, searchTerm) &&
+      (filterTeam === "all" ||
+        user.team === filterTeam ||
+        (filterTeam !== "both" && user.team === "both")),
+  );
 
   const sponsoringCount = users.filter((u) => u.team === "sponsoring").length;
   const logisticsCount = users.filter((u) => u.team === "logistics").length;
   const bothCount = users.filter((u) => u.team === "both").length;
   const unassignedCount =
     users.length - sponsoringCount - logisticsCount - bothCount;
-
-  if (loading) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[500px] gap-4">
-        <div className="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-primary"></div>
-        <p className="text-gray-500 font-medium animate-pulse">
-          Synchronizing Control Center...
-        </p>
-      </div>
-    );
-  }
 
   return (
     <div className="max-w-7xl mx-auto space-y-8 pb-12">
@@ -255,17 +179,17 @@ export const SuperAdmin = () => {
             <div className="p-2 bg-primary/10 rounded-xl text-primary">
               <ShieldCheck size={28} />
             </div>
-            <h1 className="text-4xl font-black text-text tracking-tight uppercase">
+            <h1 className="text-2xl md:text-4xl font-black text-text tracking-tight uppercase">
               Control Center
             </h1>
           </div>
           <p className="text-gray-500 font-medium ml-1">
-            Universal infrastructure monitoring and system analytics.
+            Members, scores and activity of {season.name}.
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
           <button
-            onClick={() => fetchData(true)}
+            onClick={reload}
             disabled={refreshing}
             className="flex items-center gap-2 px-5 py-2.5 bg-white border border-gray-200 rounded-2xl hover:bg-gray-50 transition-all shadow-sm active:scale-95 disabled:opacity-50"
           >
@@ -275,14 +199,14 @@ export const SuperAdmin = () => {
             </span>
           </button>
           <button
-            onClick={handleExportData}
+            onClick={() => show("export")}
             className="flex items-center gap-2 px-5 py-2.5 bg-white border border-gray-200 rounded-2xl hover:bg-gray-50 transition-all shadow-sm active:scale-95 text-gray-700"
           >
             <Download size={18} />
-            <span className="font-semibold">Export DB</span>
+            <span className="font-semibold">Export</span>
           </button>
           <button
-            onClick={handleEmailAll}
+            onClick={() => show("broadcast")}
             className="flex items-center gap-2 px-5 py-2.5 bg-primary text-white rounded-2xl hover:bg-primary/90 transition-all shadow-xl shadow-primary/20 active:scale-95"
           >
             <Mail size={18} />
@@ -291,33 +215,35 @@ export const SuperAdmin = () => {
         </div>
       </div>
 
+      <ErrorNote>{error}</ErrorNote>
+
       {/* Stats Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
         <StatCard
           icon={<Users className="text-blue-600" />}
-          label="Team Team"
-          value={stats.totalUsers}
-          trend="Active Personnel"
+          label="Members"
+          value={data.active.length}
+          trend="With access"
           color="blue"
         />
         <StatCard
           icon={<Zap className="text-purple-600" />}
-          label="Pulse Actions"
-          value={stats.totalActivities}
-          trend={`${stats.activeToday} today`}
+          label="Contact Actions"
+          value={data.actions}
+          trend={`${data.actionsToday} today`}
           color="purple"
         />
         <StatCard
           icon={<DbIcon className="text-emerald-600" />}
           label="Records"
-          value={stats.totalEntries}
-          trend="Matrix synced"
+          value={data.records}
+          trend="Companies + logistics"
           color="emerald"
         />
         <StatCard
           icon={<Target className="text-orange-600" />}
-          label="Conversion"
-          value={stats.signedDeals}
+          label="Signed"
+          value={data.signed}
           trend="Signed contracts"
           color="orange"
         />
@@ -326,7 +252,7 @@ export const SuperAdmin = () => {
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-8">
         {/* Leaderboard Section - 8 cols */}
         <Card className="xl:col-span-8 overflow-hidden border-none shadow-2xl bg-white/70 backdrop-blur-xl ring-1 ring-black/5">
-          <div className="p-6 border-b border-gray-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div className="p-4 md:p-6 border-b border-gray-100 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 bg-primary/10 rounded-xl flex items-center justify-center text-primary">
                 <Trophy size={20} />
@@ -335,42 +261,44 @@ export const SuperAdmin = () => {
                 <h2 className="text-xl font-black text-text uppercase">
                   Leaderboard
                 </h2>
-                <p className="text-[10px] text-gray-400 font-bold uppercase tracking-widest">
-                  Performers Matrix
+                <p className="text-[11px] text-gray-500 font-bold uppercase tracking-widest">
+                  {season.name}
                 </p>
               </div>
             </div>
 
             <div className="flex flex-col sm:flex-row gap-3">
-              <div className="relative">
+              <div className="relative flex-1">
                 <Search
-                  className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500"
                   size={16}
                 />
                 <input
                   type="text"
+                  aria-label="Search members"
                   placeholder="Search users by name, email..."
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  className="pl-9 pr-8 py-2 bg-gray-100/50 border-none rounded-2xl focus:ring-2 focus:ring-primary/20 w-full sm:w-60 transition-all text-sm font-semibold"
+                  className="pl-9 pr-9 h-11 bg-gray-100/50 border-none rounded-2xl focus:ring-2 focus:ring-primary/20 w-full sm:w-60 transition-all text-sm font-semibold"
                 />
                 {searchTerm && (
                   <button
                     type="button"
                     onClick={() => setSearchTerm("")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 transition-colors"
-                    title="Clear search"
+                    className="absolute right-0 top-1/2 -translate-y-1/2 p-3.5 text-gray-500 hover:text-gray-600 transition-colors"
+                    aria-label="Clear search"
                   >
                     <X size={14} />
                   </button>
                 )}
               </div>
               <select
+                aria-label="Filter by team"
                 value={filterTeam}
                 onChange={(e) => setFilterTeam(e.target.value)}
-                className="px-4 py-2 bg-gray-100/50 border-none rounded-2xl focus:ring-2 focus:ring-primary/20 text-sm font-semibold cursor-pointer"
+                className="px-4 h-11 w-full sm:w-auto bg-gray-100/50 border-none rounded-2xl focus:ring-2 focus:ring-primary/20 text-sm font-semibold cursor-pointer"
               >
-                <option value="all">Global</option>
+                <option value="all">All Teams</option>
                 <option value="sponsoring">Sponsoring</option>
                 <option value="logistics">Logistics</option>
                 <option value="both">Both Teams</option>
@@ -379,69 +307,69 @@ export const SuperAdmin = () => {
           </div>
 
           <div className="overflow-hidden">
-            <div className="max-h-[500px] overflow-y-auto custom-scrollbar">
+            <div className="max-h-[500px] overflow-y-auto">
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 bg-white/90 backdrop-blur-md z-20">
-                  <tr className="text-gray-400 text-[9px] font-black uppercase tracking-[0.2em] border-b border-gray-50">
-                    <th className="px-6 py-4">Rank & Identity</th>
-                    <th className="px-8 py-4 text-center">Team</th>
-                    <th className="px-8 py-4 text-center">Score</th>
+                  <tr className="text-gray-500 text-[11px] font-black uppercase tracking-wider border-b border-gray-50">
+                    <th className="px-3 md:px-6 py-4">Rank & Identity</th>
+                    <th className="px-2 md:px-8 py-4 text-center">Team</th>
+                    <th className="px-2 md:px-8 py-4 text-center">Score</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-50">
                   {filteredUsers.length > 0 ? (
-                    filteredUsers.map((user, index) => (
+                    filteredUsers.map((user) => (
                       <tr
-                        key={user.id}
+                        key={user.user_id}
                         className="hover:bg-gray-50/80 transition-all duration-300 group"
                       >
-                        <td className="px-6 py-5">
-                          <div className="flex items-center gap-4">
+                        <td className="px-3 md:px-6 py-5">
+                          <div className="flex items-center gap-2 md:gap-4">
                             <div
-                              className={`w-8 h-8 rounded-lg flex items-center justify-center font-black text-sm ${
-                                index === 0
-                                  ? "bg-yellow-400 text-white shadow-lg shadow-yellow-200"
-                                  : index === 1
-                                    ? "bg-gray-300 text-white shadow-lg shadow-gray-200"
-                                    : index === 2
-                                      ? "bg-orange-400 text-white shadow-lg shadow-orange-200"
-                                      : "bg-gray-100 text-gray-400"
+                              className={`w-8 h-8 shrink-0 rounded-lg flex items-center justify-center font-black text-sm ${
+                                user.rank === 1
+                                  ? "bg-yellow-400 text-yellow-950 shadow-lg shadow-yellow-200"
+                                  : user.rank === 2
+                                    ? "bg-gray-300 text-gray-900 shadow-lg shadow-gray-200"
+                                    : user.rank === 3
+                                      ? "bg-orange-400 text-orange-950 shadow-lg shadow-orange-200"
+                                      : "bg-gray-100 text-gray-500"
                               }`}
                             >
-                              {index + 1}
+                              {user.rank}
                             </div>
-                            <div>
-                              <p className="font-bold text-text text-sm leading-tight">
+                            <div className="min-w-0">
+                              <p className="font-bold text-text text-sm leading-tight break-words">
                                 {user.full_name || "Anonymous"}
                               </p>
-                              <p className="text-[10px] text-gray-400 font-bold mt-0.5 flex items-center gap-1">
-                                <Mail size={10} /> {user.email}
+                              <p className="text-[11px] text-gray-500 font-bold mt-0.5 break-all">
+                                {user.email}
                               </p>
                             </div>
                           </div>
                         </td>
-                        <td className="px-8 py-5 text-center">
+                        <td className="px-2 md:px-8 py-5 text-center">
                           <Badge
                             variant="default"
                             className={
                               user.team === "sponsoring"
-                                ? "bg-blue-500/10 text-blue-600 border-none px-3 font-black text-[9px]"
+                                ? "bg-blue-500/10 text-blue-600 border-none px-3 font-black text-[11px]"
                                 : user.team === "logistics"
-                                  ? "bg-purple-500/10 text-purple-600 border-none px-3 font-black text-[9px]"
+                                  ? "bg-purple-500/10 text-purple-600 border-none px-3 font-black text-[11px]"
                                   : user.team === "both"
-                                    ? "bg-emerald-500/10 text-emerald-600 border-none px-3 font-black text-[9px]"
-                                    : "bg-gray-500/10 text-gray-400 border-none px-3 font-black text-[9px]"
+                                    ? "bg-emerald-500/10 text-emerald-600 border-none px-3 font-black text-[11px]"
+                                    : "bg-gray-500/10 text-gray-500 border-none px-3 font-black text-[11px]"
                             }
                           >
-                            {user.team?.toUpperCase() || "EXTERNAL"}
+                            {user.team?.toUpperCase() || "NO TEAM"}
                           </Badge>
                         </td>
-                        <td className="px-8 py-5 text-center">
+                        <td className="px-2 md:px-8 py-5 text-center">
                           <div className="flex flex-col items-center">
                             <span className="text-lg font-black text-primary">
-                              {user.ranking || 0}
+                              {user.points}
                             </span>
-                            <span className="text-[8px] text-primary/60 font-black uppercase tracking-widest">
+                            <span className="text-[11px] text-primary font-black uppercase tracking-widest">
                               Points
                             </span>
                           </div>
@@ -452,9 +380,9 @@ export const SuperAdmin = () => {
                     <tr>
                       <td
                         colSpan={3}
-                        className="px-6 py-12 text-center text-gray-400 font-bold uppercase tracking-widest text-xs"
+                        className="px-6 py-12 text-center text-gray-500 font-bold uppercase tracking-widest text-xs"
                       >
-                        No operators found in current matrix
+                        No members found
                       </td>
                     </tr>
                   )}
@@ -470,7 +398,7 @@ export const SuperAdmin = () => {
           <Card className="p-6 border-none shadow-xl bg-white space-y-6">
             <h3 className="text-lg font-black text-text flex items-center gap-2 uppercase tracking-tight">
               <PieChart className="text-blue-600" size={18} />
-              Sector Allocation
+              Teams
             </h3>
             <div className="space-y-4">
               <TeamBar
@@ -511,7 +439,7 @@ export const SuperAdmin = () => {
             </h3>
             <div className="grid grid-cols-1 gap-3 relative z-10">
               <button
-                onClick={() => setIsAuditModalOpen(true)}
+                onClick={() => show("audit")}
                 className="w-full flex items-center justify-between p-3 bg-white/5 hover:bg-white/10 rounded-xl transition-all border border-white/5 group/btn"
               >
                 <div className="flex items-center gap-3">
@@ -520,28 +448,28 @@ export const SuperAdmin = () => {
                     size={18}
                   />
                   <span className="text-xs font-black uppercase tracking-widest text-white/80">
-                    Audit Log
+                    Activity Log
                   </span>
                 </div>
                 <ArrowUpRight size={14} className="text-white/20" />
               </button>
-              <button
-                onClick={() => setIsPermissionsModalOpen(true)}
+              <Link
+                to="/access"
                 className="w-full flex items-center justify-between p-3 bg-white/5 hover:bg-white/10 rounded-xl transition-all border border-white/5 group/btn"
               >
                 <div className="flex items-center gap-3">
-                  <Lock
+                  <KeyRound
                     className="text-orange-400 group-hover/btn:scale-110 transition-transform"
                     size={18}
                   />
                   <span className="text-xs font-black uppercase tracking-widest text-white/80">
-                    Permissions
+                    Access & Seasons
                   </span>
                 </div>
                 <ArrowUpRight size={14} className="text-white/20" />
-              </button>
+              </Link>
               <button
-                onClick={() => fetchData(true)}
+                onClick={reload}
                 className="w-full flex items-center justify-between p-3 bg-white/5 hover:bg-white/10 rounded-xl transition-all border border-white/5 group/btn"
               >
                 <div className="flex items-center gap-3">
@@ -550,7 +478,7 @@ export const SuperAdmin = () => {
                     size={18}
                   />
                   <span className="text-xs font-black uppercase tracking-widest text-white/80">
-                    Pulse Sync
+                    Refresh
                   </span>
                 </div>
                 <ArrowUpRight size={14} className="text-white/20" />
@@ -562,17 +490,17 @@ export const SuperAdmin = () => {
 
       {/* Audit Log Modal */}
       <Modal
-        isOpen={isAuditModalOpen}
-        onClose={() => setIsAuditModalOpen(false)}
-        title="SYSTEM EVENT LOG"
+        isOpen={open === "audit"}
+        onClose={() => setOpen(null)}
+        title="Activity Log"
         size="lg"
       >
-        <div className="space-y-4 max-h-[60vh] overflow-y-auto px-4 py-2 custom-scrollbar">
-          {allActivities.length > 0 ? (
-            allActivities.map((a) => (
+        <div className="space-y-4 md:px-4 py-2">
+          {data.activities.length > 0 ? (
+            data.activities.map((a) => (
               <div
                 key={a.id}
-                className="flex items-center justify-between p-4 bg-gray-50 rounded-2xl border border-gray-100"
+                className="flex flex-wrap gap-2 items-center justify-between p-4 bg-gray-50 rounded-2xl border border-gray-100"
               >
                 <div className="flex items-center gap-4">
                   <div
@@ -586,76 +514,73 @@ export const SuperAdmin = () => {
                   </div>
                   <div>
                     <p className="text-sm font-black text-text uppercase italic">
-                      {a.user_name}
+                      {a.profiles?.full_name || "Former member"}
                     </p>
-                    <p className="text-[10px] text-gray-500 font-bold uppercase">
-                      Team: {a.contact_method} | Source: {a.source}
+                    <p className="text-[11px] text-gray-500 font-bold uppercase">
+                      {methodLabel(a.contact_method)} | {a.source}
                     </p>
                   </div>
                 </div>
-                <p className="text-[10px] font-black text-gray-400">
-                  {new Date(a.created_at).toLocaleString("en-US")}
+                <p className="text-[11px] font-black text-gray-500">
+                  {new Date(a.created_at).toLocaleString("en-GB")}
                 </p>
               </div>
             ))
           ) : (
-            <p className="text-center text-gray-400 py-12 uppercase font-black text-xs tracking-widest">
-              Zero events logged
+            <p className="text-center text-gray-500 py-12 uppercase font-black text-xs tracking-widest">
+              No activity yet
             </p>
           )}
         </div>
       </Modal>
 
-      {/* Permissions Modal */}
-      <Modal
-        isOpen={isPermissionsModalOpen}
-        onClose={() => setIsPermissionsModalOpen(false)}
-        title="ACCESS CONTROL TeamS"
-        size="md"
-      >
-        <div className="p-6 space-y-6 text-center">
-          <div className="mx-auto w-20 h-20 bg-orange-100 text-orange-600 rounded-3xl flex items-center justify-center animate-pulse">
-            <Lock size={40} />
-          </div>
-          <div>
-            <h3 className="text-xl font-black text-text uppercase">
-              Security Architecture
-            </h3>
-            <p className="text-sm text-gray-500 mt-2 font-medium">
-              System access is currently governed by email-whitelist Teams
-              defined in{" "}
-              <code className="bg-gray-100 px-2 py-0.5 rounded text-primary">
-                constants.ts
-              </code>
-              .
-            </p>
-          </div>
-          <div className="grid grid-cols-2 gap-4">
-            <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100">
-              <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">
-                Total Authorized
-              </p>
-              <p className="text-2xl font-black text-primary">
-                {stats.totalUsers}
-              </p>
-            </div>
-            <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100">
-              <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">
-                Super Admin
-              </p>
-              <p className="text-2xl font-black text-emerald-600">Active</p>
-            </div>
-          </div>
-          <p className="text-[10px] text-gray-400 italic">
-            Global permissions are strictly inherited from the identity layer.
+      <Modal isOpen={open === "export"} onClose={() => setOpen(null)} title={`Export ${season.name}`} size="sm">
+        <div className="grid gap-3">
+          <Button variant="outline" onClick={exportMembers}>Members and scores</Button>
+          <Button variant="outline" onClick={() => exportContacts("companies")}>Companies</Button>
+          <Button variant="outline" onClick={() => exportContacts("logistics")}>Logistics</Button>
+          <Message message={message} />
+        </div>
+      </Modal>
+
+      <Modal isOpen={open === "broadcast"} onClose={() => setOpen(null)} title="Broadcast" size="sm">
+        <div className="grid gap-3">
+          <p className="text-sm text-gray-600">
+            Write to the {emails.length} people with access to {season.name}. Addresses go in Bcc, so nobody sees the others.
           </p>
+          <Button onClick={copyEmails}>Copy all addresses</Button>
+          {groups.map((group, i) => (
+            <a
+              key={i}
+              href={`mailto:?bcc=${encodeURIComponent(group.join(","))}&subject=${encodeURIComponent("Update from Fler")}`}
+              className="text-center py-2.5 rounded-xl border-2 border-gray-200 font-medium text-gray-700 hover:border-primary hover:text-primary"
+            >
+              Open in mail app{groups.length > 1 ? ` (group ${i + 1} of ${groups.length})` : ""}
+            </a>
+          ))}
+          <Message message={message} />
         </div>
       </Modal>
     </div>
   );
 };
 
-const StatCard = ({ icon, label, value, trend, color }: any) => {
+const Message = ({ message }: { message?: { ok: boolean; text: string } }) =>
+  !message ? null : message.ok ? (
+    <p role="status" className="text-sm text-emerald-700 font-medium">{message.text}</p>
+  ) : (
+    <ErrorNote>{message.text}</ErrorNote>
+  );
+
+interface StatCardProps {
+  icon: React.ReactElement<{ size?: number }>;
+  label: string;
+  value: number;
+  trend: string;
+  color: string;
+}
+
+const StatCard = ({ icon, label, value, trend, color }: StatCardProps) => {
   const colorClasses: Record<string, string> = {
     blue: "bg-blue-500/5 bg-blue-50 text-blue-600 ring-blue-500/10",
     purple: "bg-purple-500/5 bg-purple-50 text-purple-600 ring-purple-500/10",
@@ -676,7 +601,7 @@ const StatCard = ({ icon, label, value, trend, color }: any) => {
           {React.cloneElement(icon, { size: 28 })}
         </div>
         <div>
-          <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest leading-none mb-2">
+          <p className="text-[11px] font-black text-gray-500 uppercase tracking-widest leading-none mb-2">
             {label}
           </p>
           <h3 className="text-3xl font-black text-text mt-0.5 tracking-tight">
@@ -685,24 +610,21 @@ const StatCard = ({ icon, label, value, trend, color }: any) => {
         </div>
       </div>
       <div className="mt-6 flex items-center justify-between relative z-10 px-1">
-        <span className="text-[11px] font-black text-gray-400 bg-gray-50 px-3 py-1 rounded-full uppercase tracking-tighter shadow-sm">
+        <span className="text-[11px] font-black text-gray-500 bg-gray-50 px-3 py-1 rounded-full uppercase tracking-tighter shadow-sm">
           {trend}
         </span>
-        <div className="flex items-center gap-1 text-emerald-500">
-          <ArrowUpRight size={16} />
-        </div>
       </div>
     </Card>
   );
 };
 
-const TeamBar = ({ label, count, total, color }: any) => {
+const TeamBar = ({ label, count, total, color }: { label: string; count: number; total: number; color: string }) => {
   const percentage = total > 0 ? (count / total) * 100 : 0;
   return (
     <div className="space-y-2">
       <div className="flex justify-between items-end">
-        <span className="text-[10px] font-black uppercase tracking-[0.15em] text-gray-500">
-          {label} Team
+        <span className="text-[11px] font-black uppercase tracking-[0.15em] text-gray-500">
+          {label}
         </span>
         <span className="text-xs font-black text-text">
           {count} ({Math.round(percentage)}%)

@@ -109,7 +109,7 @@ export function matchToken(queryToken: string, targetToken: string): boolean {
 /**
  * Recursively extracts searchable text values from an item or object.
  */
-function extractSearchableText(target: any): string {
+function extractSearchableText(target: unknown): string {
   if (target === null || target === undefined) return '';
   
   if (typeof target === 'string' || typeof target === 'number' || typeof target === 'boolean') {
@@ -120,17 +120,15 @@ function extractSearchableText(target: any): string {
     const values: string[] = [];
     const visited = new Set();
 
-    const walk = (obj: any, depth = 0) => {
-      if (depth > 4 || !obj || visited.has(obj)) return;
+    const walk = (obj: object, depth = 0) => {
+      if (depth > 4 || visited.has(obj)) return;
       visited.add(obj);
 
-      for (const key of Object.keys(obj)) {
+      for (const [key, val] of Object.entries(obj)) {
         // Skip technical/internal key names
         if (key === 'id' || key === 'created_at' || key === 'updated_at' || key === 'assigned_user_id') {
           continue;
         }
-
-        const val = obj[key];
         if (val !== null && val !== undefined) {
           if (typeof val === 'string' || typeof val === 'number') {
             values.push(String(val));
@@ -154,7 +152,7 @@ function extractSearchableText(target: any): string {
  * @param target - String, number, object, or contact item to match against
  * @param query - The search text typed by the user
  */
-export function advancedMatch(target: any, query: string): boolean {
+export function advancedMatch(target: unknown, query: string): boolean {
   if (!query || query.trim() === '') return true;
   if (!target) return false;
 
@@ -175,7 +173,7 @@ export function advancedMatch(target: any, query: string): boolean {
   }
 
   // Strategy B: Split target text into word tokens
-  const targetWords = normalizedTarget.split(/[\s,._\-/@+()\[\]{}]+/).filter(Boolean);
+  const targetWords = normalizedTarget.split(/[\s,._\-/@+()[\]{}]+/).filter(Boolean);
 
   // Strategy C: Every query token must match at least one target token or substring
   return queryTokens.every(qToken => {

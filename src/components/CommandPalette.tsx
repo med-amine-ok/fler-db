@@ -1,8 +1,12 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useCallback, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Search, Calendar, Database, Users, User, CornerDownLeft, Sparkles, Building2, Box } from 'lucide-react';
+import { Search, Calendar, Database, Users, User, CornerDownLeft, Sparkles, Building2, Box, LayoutDashboard } from 'lucide-react';
 import { clsx } from 'clsx';
 import { advancedMatch } from '../utils/search';
+import { useAccess } from '../lib/access';
+import { loadEvents } from '../lib/data';
+import { useDialog } from '../hooks/useDialog';
+import { useLoad } from '../hooks/useLoad';
 
 interface CommandPaletteProps {
   isOpen: boolean;
@@ -18,52 +22,37 @@ interface CommandItem {
   action: () => void;
 }
 
-export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
+export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) =>
+  isOpen ? <Palette onClose={onClose} /> : null;
+
+const Palette = ({ onClose }: { onClose: () => void }) => {
   const navigate = useNavigate();
+  const { season, canWrite } = useAccess();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (isOpen) {
-      setQuery('');
-      setSelectedIndex(0);
-      setTimeout(() => inputRef.current?.focus(), 50);
-    }
-  }, [isOpen]);
-
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        onClose();
-      }
-    };
-    if (isOpen) {
-      window.addEventListener('keydown', handleKeyDown);
-    }
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen, onClose]);
+  const ref = useDialog(true, onClose);
+  const load = useCallback(() => loadEvents(season.id), [season.id]);
+  const { data: events = [] } = useLoad(load);
 
   const items: CommandItem[] = [
     // Pages
-    { id: 'home', title: 'Go to Overview', description: 'View the executive dashboard', category: 'Pages', icon: LayoutDashboardIcon, action: () => { navigate('/home'); onClose(); } },
+    { id: 'home', title: 'Go to Overview', description: 'View the executive dashboard', category: 'Pages', icon: LayoutDashboard, action: () => { navigate('/home'); onClose(); } },
     { id: 'database', title: 'Go to Database', description: 'Manage raw data and profiles', category: 'Pages', icon: Database, action: () => { navigate('/database'); onClose(); } },
     { id: 'events', title: 'Go to Events', description: 'Browse all events and dossiers', category: 'Pages', icon: Calendar, action: () => { navigate('/events'); onClose(); } },
     { id: 'teams', title: 'Go to Teams', description: 'Manage Logistics and Sponsoring teams', category: 'Pages', icon: Users, action: () => { navigate('/teams'); onClose(); } },
     { id: 'profile', title: 'Go to My Profile', description: 'View your profile and progress', category: 'Pages', icon: User, action: () => { navigate('/profile'); onClose(); } },
     
     // Quick Actions
-    { id: 'add-sponsorship', title: 'Add Sponsorship Contract', description: 'Register a new sponsorship lead', category: 'Actions', icon: Building2, action: () => { navigate('/teams/sponsoring/1/add'); onClose(); } },
-    { id: 'add-logistics', title: 'Add Logistics Resource', description: 'Allocate a new resource or venue', category: 'Actions', icon: Box, action: () => { navigate('/teams/logistics/add'); onClose(); } },
-    { id: 'add-db-entry', title: 'Add Database Entry', description: 'Insert a new item to DB', category: 'Actions', icon: Database, action: () => { navigate('/database/add'); onClose(); } },
+    ...(canWrite ? [
+      { id: 'add-sponsorship', title: 'Add Company', description: 'Register a new sponsorship lead', category: 'Actions' as const, icon: Building2, action: () => { navigate('/teams/sponsoring/global/add'); onClose(); } },
+      { id: 'add-logistics', title: 'Add Logistics Resource', description: 'Add a hotel, venue, food, goodies or passage', category: 'Actions' as const, icon: Box, action: () => { navigate('/teams/logistics/add'); onClose(); } },
+    ] : []),
 
-    // Events Workspaces
-    { id: 'evt-aec', title: 'Open AEC Workspace', description: 'Algerian Engineering Competition', category: 'Events', icon: Sparkles, action: () => { navigate('/events/1/dossier'); onClose(); } },
-    { id: 'evt-poly', title: 'Open Polymaze Workspace', description: 'Robotics Labyrinth Competition', category: 'Events', icon: Sparkles, action: () => { navigate('/events/3/dossier'); onClose(); } },
-    { id: 'evt-gala', title: 'Open GALA Workspace', description: 'Premium annual networking event', category: 'Events', icon: Sparkles, action: () => { navigate('/events/2/dossier'); onClose(); } },
-    { id: 'evt-steps', title: 'Open STEPS Workspace', description: 'Career path mentoring program', category: 'Events', icon: Sparkles, action: () => { navigate('/events/5/dossier'); onClose(); } },
-    { id: 'evt-mclass', title: 'Open MasterClass Workspace', description: 'Specialized technology seminars', category: 'Events', icon: Sparkles, action: () => { navigate('/events/6/dossier'); onClose(); } },
+    // Events of the current season
+    ...events.map((e) => ({
+      id: `evt-${e.id}`, title: `Open ${e.name}`, description: `${season.name} event`, category: 'Events' as const, icon: Sparkles,
+      action: () => { navigate(`/events/${e.id}/dossier`); onClose(); },
+    })),
   ];
 
   const filteredItems = items.filter(item =>
@@ -73,10 +62,6 @@ export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
       category: item.category,
     }, query)
   );
-
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'ArrowDown') {
@@ -93,8 +78,6 @@ export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
     }
   };
 
-  if (!isOpen) return null;
-
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center pt-[15vh] px-4">
       {/* Backdrop */}
@@ -102,22 +85,27 @@ export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
 
       {/* Panel */}
       <div 
-        ref={containerRef}
+        ref={ref}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search"
+        tabIndex={-1}
         className="relative bg-white/95 backdrop-blur-md rounded-2xl shadow-2xl border border-gray-200/50 w-full max-w-lg overflow-hidden flex flex-col max-h-[50vh] transition-all duration-300 transform scale-100"
       >
         {/* Search Input */}
         <div className="flex items-center px-4 border-b border-gray-100 py-3.5">
           <Search className="text-gray-400 mr-3" size={20} />
           <input
-            ref={inputRef}
+            autoFocus
+            aria-label="Search pages, actions and events"
             type="text"
             placeholder="Type a command or search..."
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => { setQuery(e.target.value); setSelectedIndex(0); }}
             onKeyDown={handleKeyDown}
-            className="w-full bg-transparent border-0 text-text placeholder-gray-400 focus:outline-none focus:ring-0 text-base"
+            className="w-full min-h-11 bg-transparent border-0 text-text placeholder-gray-400 focus:outline-none focus:ring-0 text-base"
           />
-          <div className="flex items-center gap-1 bg-gray-100 px-2 py-0.5 rounded text-[10px] font-bold text-gray-500">
+          <div className="flex items-center gap-1 bg-gray-100 px-2 py-0.5 rounded text-[11px] font-bold text-gray-500">
             <span>ESC</span>
           </div>
         </div>
@@ -155,7 +143,7 @@ export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
                     {isSelected ? (
                       <CornerDownLeft size={14} className="text-white/70" />
                     ) : (
-                      <span className="text-[10px] text-gray-400 uppercase font-bold bg-gray-100 px-2 py-0.5 rounded group-hover:bg-primary/10 group-hover:text-primary">
+                      <span className="text-[11px] text-gray-400 uppercase font-bold bg-gray-100 px-2 py-0.5 rounded group-hover:bg-primary/10 group-hover:text-primary">
                         {item.category}
                       </span>
                     )}
@@ -165,7 +153,7 @@ export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
             </div>
           ) : (
             <div className="text-center py-8 text-gray-400">
-              <p className="text-sm">No results found for "{query}"</p>
+              <p className="text-sm">No results found for &quot;{query}&quot;</p>
             </div>
           )}
         </div>
@@ -173,25 +161,3 @@ export const CommandPalette = ({ isOpen, onClose }: CommandPaletteProps) => {
     </div>
   );
 };
-
-function LayoutDashboardIcon(props: any) {
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      width="24"
-      height="24"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      {...props}
-    >
-      <rect width="7" height="9" x="3" y="3" rx="1" />
-      <rect width="7" height="5" x="14" y="3" rx="1" />
-      <rect width="7" height="9" x="14" y="12" rx="1" />
-      <rect width="7" height="5" x="3" y="16" rx="1" />
-    </svg>
-  );
-}

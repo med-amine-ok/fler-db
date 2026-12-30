@@ -1,5 +1,5 @@
 import React, { type HTMLAttributes } from 'react';
-import { cn } from './Button'; // Reusing cn utility
+import { cn } from './cn';
 
 interface CardProps extends HTMLAttributes<HTMLDivElement> {
   hover?: boolean;
